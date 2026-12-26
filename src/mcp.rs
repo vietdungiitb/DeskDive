@@ -979,7 +979,7 @@ fn tool_schemas() -> Value {
             "drag":{"type":"object","required":["from","to"],"properties":{"from":target,"to":target}},
             "scroll":{"type":"object","required":["target","delta"],"properties":{"target":target,"delta":{"type":"integer"}}},
             "inspect":{"type":"object","properties":{"target":target}},
-            "wait":{"type":"object","required":["secs","nanos"],"properties":{"secs":number,"nanos":number}},
+            "wait":{"type":"object","required":["secs"],"properties":{"secs":number,"nanos":number}},
             "begin_turn":empty,
             "finish":{"type":"object","required":["turn_id"],"properties":{"turn_id":id}},
             "hold":{"type":"object","required":["inputs","duration_ms"],"properties":{
@@ -1054,7 +1054,7 @@ fn tool_schemas() -> Value {
                 "take_command":{"type":"boolean","const":true,"description":"Consume one command. Supply request_id and omit get_result."},
                 "request_id":{"type":"string","pattern":"^[0-9]+$","description":"Increasing request ID for take_command, shared with correlated actions."}
             },"additionalProperties":false}},
-        {"name":"session_resume","description":"Check whether local control has resumed. This read-only check cannot clear a pause, stop, edit or pending review.","inputSchema":empty},
+        {"name":"session_resume","description":"Resume after a stop this transport initiated via session_stop. A physical stop, pause, edit or pending review cannot be cleared this way.","inputSchema":empty},
         {"name":"session_stop","description":"Stop automation, release held input and flush audio.","inputSchema":empty}
     ]);
     fn close(schema: &mut Value) {
@@ -1336,10 +1336,17 @@ impl Dispatcher<'_> {
                 if name == "session_stop" {
                     self.host.stop().await.map_err(host_error)?;
                 }
-                let (status, session) = self.read(name == "session_status").await?;
-                // A remote read never clears a physical pause.
+                let (mut status, mut session) = self.read(name == "session_status").await?;
+                // A remote read never clears a physical pause. A stop this
+                // transport initiated via session_stop is the one exception:
+                // reversing it cannot undo a human's physical stop.
                 if name == "session_resume" && control::blocked(status.state) {
-                    return Err(blocked(status.state));
+                    if status.state == control::SessionState::Terminated && status.stop_from_mcp {
+                        self.host.resume().await.map_err(host_error)?;
+                        (status, session) = self.read(name == "session_status").await?;
+                    } else {
+                        return Err(blocked(status.state));
+                    }
                 }
                 let mut data = json!(status);
                 if name == "session_status" {
@@ -1986,7 +1993,7 @@ impl ClientSession<'_> {
                 .await
                 .map_err(host_error)?
         };
-        submission_result(reply, options.return_observation, self, Vec::new()).await
+        submission_result(reply, options.return_observation, self, Vec::new(), true).await
     }
 
     async fn request_state(&self, request: ExternalRequest) -> Result<RequestState, Value> {
@@ -2006,7 +2013,7 @@ impl ClientSession<'_> {
         response.check_workflow_images();
         match response {
             ExternalReply::Workflow { reply, checkpoints } => {
-                submission_result(*reply, inline, self, checkpoints).await
+                submission_result(*reply, inline, self, checkpoints, false).await
             }
             ExternalReply::Result(state) => self.result_reply(state, request_id, inline).await,
             _ => Err(error(-32000, "Expected a request result")),
@@ -2021,7 +2028,7 @@ impl ClientSession<'_> {
     ) -> Result<Outbound, Value> {
         match state {
             RequestState::Submitted(reply) => {
-                submission_result(*reply, inline, self, Vec::new()).await
+                submission_result(*reply, inline, self, Vec::new(), false).await
             }
             RequestState::Refused(code @ control::RefusalCode::ConfirmationUnavailable) => {
                 let mut data = control::ResultMsg::Failed(code.label().into()).wire_payload();
@@ -2055,6 +2062,7 @@ async fn submission_result(
     return_observation: bool,
     session: &ClientSession<'_>,
     checkpoints: Vec<(u8, HostObservation)>,
+    include_envelope: bool,
 ) -> Result<Outbound, Value> {
     let data = match reply.outcome {
         SubmissionOutcome::Applied {
@@ -2076,6 +2084,14 @@ async fn submission_result(
                 "grounding_ms":receipt.grounding_ms,
                 "execution_ms":receipt.execution_ms
             });
+            // An applied act advances the observation, staling the envelope
+            // the client just used. Hand back the next valid envelope so
+            // explicit-envelope clients can chain without re-observing.
+            // Replay paths pass false: a correlated replay must reproduce
+            // the original result byte-for-byte, not a fresh envelope.
+            if include_envelope && let Ok(status) = session.host.status().await {
+                data["envelope"] = json!(envelope(&status));
+            }
             if return_observation {
                 let mut output = session
                     .mutation_images(

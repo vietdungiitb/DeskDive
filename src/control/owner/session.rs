@@ -324,6 +324,7 @@ impl Owner {
                 });
             }
             self.progress = gate::ProgressGuard::default();
+            self.status.stop_from_mcp = false;
             self.status.state = Ready;
             self.status.pause_cause = None;
             self.status.error_pause = false;
@@ -471,6 +472,23 @@ impl Owner {
     }
 
     pub(super) async fn interrupt(&mut self, state: SessionState) -> Result<(), ControlError> {
+        self.interrupt_from(state, false).await
+    }
+
+    /// Like [`Self::interrupt`], but records whether a terminal stop came from
+    /// the programmatic host path (`Control::Stop`) so MCP `session_resume`
+    /// can reverse exactly that case. Physical stops never pass `true`.
+    pub(super) async fn interrupt_from(
+        &mut self,
+        state: SessionState,
+        from_mcp: bool,
+    ) -> Result<(), ControlError> {
+        // A programmatic stop only counts as MCP-originated when it is the
+        // transition into Terminated: stopping an already physically paused
+        // session must not launder the physical stop into an MCP one.
+        self.status.stop_from_mcp = from_mcp
+            && state == SessionState::Terminated
+            && (self.status.stop_from_mcp || !blocked(self.status.state));
         let cause = if blocked(state) {
             ControlError::Blocked(state)
         } else {

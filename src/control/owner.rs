@@ -594,6 +594,7 @@ impl Owner {
                 grant_owner: None,
                 pause_cause: None,
                 error_pause: false,
+                stop_from_mcp: false,
             },
             token: CancellationToken::new(),
             job: None,
@@ -1226,7 +1227,7 @@ impl Owner {
                 let _ = reply.send(Ok(self.events.subscribe()));
             }
             Control::Stop(reply) => {
-                let result = self.interrupt(Terminated).await;
+                let result = self.interrupt_from(Terminated, true).await;
                 self.reconcile_shutdown().await;
                 let _ = reply.send(result);
             }

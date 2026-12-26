@@ -2516,12 +2516,12 @@ async fn attached_mcp_declines_conflicting_actions_but_keeps_status_and_stop_ava
     let stop = attached(&control, call(5, "session_stop", json!({}))).await;
     assert_eq!(stop["result"]["structuredContent"]["state"], "terminated");
     assert_eq!(control.status().await.unwrap().grant_owner, None);
+    // The stop above came from MCP itself, so MCP resume may reverse it.
+    // Physical stops stay irreversible over MCP (see
+    // `remote_resume_cannot_clear_physical_pause_or_stop`).
     let reply = attached(&control, call(6, "session_resume", json!({}))).await;
-    assert_blocked(&reply, "terminated");
-    assert_eq!(
-        control.status().await.unwrap().state,
-        SessionState::Terminated
-    );
+    assert_eq!(reply["result"]["structuredContent"]["state"], "ready");
+    assert_eq!(control.status().await.unwrap().state, SessionState::Ready);
 }
 
 #[tokio::test]
@@ -5128,4 +5128,15 @@ async fn workflow_rejects_a_crop_even_without_requested_images_and_never_promote
     assert!(io.applied.lock().unwrap().is_empty());
     dispatcher.retire().await;
     control.stop().await.unwrap();
+}
+
+#[test]
+fn wait_action_accepts_secs_without_nanos() {
+    use deskdive::control::{Action, Update};
+    use std::time::Duration;
+    let update: Update = serde_json::from_value(json!({"ready": {"wait": {"secs": 2}}})).unwrap();
+    assert_eq!(update, Update::Ready(Action::Wait(Duration::from_secs(2))));
+    let update: Update =
+        serde_json::from_value(json!({"ready": {"wait": {"secs": 1, "nanos": 500}}})).unwrap();
+    assert_eq!(update, Update::Ready(Action::Wait(Duration::new(1, 500))));
 }

@@ -514,6 +514,22 @@ impl std::fmt::Debug for Update {
     }
 }
 
+/// `Duration`'s derived form requires both fields; wire clients commonly
+/// send only `secs`, so `nanos` defaults to 0.
+fn deserialize_duration<'de, D>(deserializer: D) -> Result<Duration, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    struct DurationWire {
+        secs: u64,
+        #[serde(default)]
+        nanos: u32,
+    }
+    let wire = DurationWire::deserialize(deserializer)?;
+    Ok(Duration::new(wire.secs, wire.nanos))
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
@@ -540,6 +556,7 @@ pub enum Action {
     Inspect {
         target: Option<Target>,
     },
+    #[serde(deserialize_with = "deserialize_duration")]
     Wait(Duration),
     Stop,
     Circle {
@@ -973,6 +990,12 @@ pub struct ControlStatus {
     pub pause_cause: Option<PauseCause>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub error_pause: bool,
+    /// True only when the terminal stop came through the programmatic
+    /// `Host::stop` path (MCP `session_stop`, TUI, daemon API) rather than a
+    /// physical stop (HUD button, double-Esc) or an error interrupt. MCP
+    /// `session_resume` may reverse only this kind of stop.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stop_from_mcp: bool,
 }
 
 pub(crate) fn is_false(value: &bool) -> bool {
